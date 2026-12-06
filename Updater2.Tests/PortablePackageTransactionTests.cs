@@ -375,6 +375,67 @@ public sealed class PortablePackageTransactionTests
     }
 
     [DataTestMethod]
+    [DataRow("prepared", false)]
+    [DataRow("committed", false)]
+    [DataRow("committed", true)]
+    [DataRow("applying", false)]
+    [DataRow("applying", true)]
+    public void EarlierJournalOnlyStopsUpdateWhenLiveFilesCannotBeVerified(string phase, bool changed)
+    {
+        using var f = new Fixture();
+        string priorFolder;
+        string priorJournal;
+        using (var first = f.Prepare())
+        {
+            priorFolder = first.TransactionRoot;
+            if (phase is "applying" or "committed")
+                first.Apply();
+            priorJournal = File.ReadAllText(Path.Combine(priorFolder, "transaction.json"));
+            if (phase == "applying")
+                priorJournal = priorJournal.Replace("\"state\":\"committed\"", "\"state\":\"applying\"", StringComparison.Ordinal);
+        }
+
+        // Simulate the process stopping after the last journal write and before cleanup.
+        Directory.CreateDirectory(priorFolder);
+        File.WriteAllText(Path.Combine(priorFolder, "transaction.json"), priorJournal);
+        if (changed)
+            File.AppendAllText(Path.Combine(f.Target, "DS4Windows.dll"), "unexpected change");
+
+        if (changed)
+        {
+            var failure = Assert.ThrowsException<IOException>(() => f.Prepare());
+            StringAssert.Contains(failure.Message, "transaction.json");
+            Assert.AreEqual(priorJournal, File.ReadAllText(Path.Combine(priorFolder, "transaction.json")));
+            return;
+        }
+
+        using var retry = f.Prepare();
+        Assert.IsFalse(Directory.Exists(priorFolder));
+        string archive = Directory.GetDirectories(Path.Combine(f.Target, "Updates"), "portable-recovery-*").Single();
+        Assert.AreEqual(priorJournal, File.ReadAllText(Path.Combine(archive, "transaction.json")));
+    }
+
+    [TestMethod]
+    public void ResolvedRecoveryIsRetainedAgainstTheVerifiedInstalledRelease()
+    {
+        using var f = new Fixture();
+        f.OwnOldFile("DS4Windows.release", "5.0.91");
+        string prior;
+        string journal;
+        using (var first = f.Prepare())
+        {
+            prior = first.TransactionRoot;
+            journal = File.ReadAllText(Path.Combine(prior, "transaction.json"));
+        }
+        Directory.CreateDirectory(prior);
+        File.WriteAllText(Path.Combine(prior, "transaction.json"), journal);
+
+        using var retry = f.Prepare();
+        string archive = Directory.GetDirectories(Path.Combine(f.Target, "Updates"), "portable-recovery-*-5.0.91").Single();
+        Assert.AreEqual(journal, File.ReadAllText(Path.Combine(archive, "transaction.json")));
+    }
+
+    [DataTestMethod]
     [DataRow("DS4Windows.exe", ".exe")]
     [DataRow("DS4Windows.exe", ".deps.json")]
     [DataRow("DS4Windows.exe", ".runtimeconfig.json")]
