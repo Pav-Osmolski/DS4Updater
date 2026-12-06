@@ -4,6 +4,12 @@ Release history for the Pav-Osmolski DS4Updater fork.
 
 ## Unreleased
 
+## [2.0.11](https://github.com/Pav-Osmolski/DS4Updater/releases/tag/v2.0.11)
+
+- Recover from interrupted portable updates when the installed files match a complete recorded state. Archive the verified recovery files and preserve unresolved transactions for inspection. Thanks to [@2mg](https://github.com/2mg) for the journals and request records in [DS4Windows #166](https://github.com/Pav-Osmolski/DS4Windows/issues/166).
+- Record the installed release on resolved recovery folders so DS4Windows can apply its Update storage preferences.
+- Replace portable transaction journals atomically so an interruption is less likely to leave an unreadable journal.
+
 ## [2.0.10](https://github.com/Pav-Osmolski/DS4Updater/releases/tag/v2.0.10)
 
 - Support portable and installed DS4Windows builds that keep their DLL and .NET configuration files under `Runtime`. Existing flat packages remain supported.

@@ -18,6 +18,8 @@ internal sealed class PortablePackageTransaction : IDisposable
     internal const string MarkerName = "DS4Windows.portable";
     internal const string MarkerText = "DS4Windows portable package v1";
     private const string TransactionPrefix = "portable-update-";
+    private const string ArchivedTransactionPrefix = "portable-recovery-";
+    private const int MaximumJournalBytes = 8 * 1024 * 1024;
     private const long MaximumArchiveBytes = 2L * 1024 * 1024 * 1024;
     private const long MaximumFileBytes = 512L * 1024 * 1024;
     private const int MaximumEntries = 10000;
@@ -103,8 +105,7 @@ internal sealed class PortablePackageTransaction : IDisposable
         PortablePackageTransaction plan = null;
         try
         {
-            if (Directory.EnumerateFileSystemEntries(updates, TransactionPrefix + "*").Any())
-                throw new IOException("An earlier portable update requires inspection. Preserve its recovery folder in Updates.");
+            ArchiveResolvedTransactions(target, updates);
             string transaction = Path.Combine(updates, TransactionPrefix + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(transaction);
             plan = new PortablePackageTransaction(target, transaction, owner, previous, oldHash, splitPackage);
@@ -136,6 +137,106 @@ internal sealed class PortablePackageTransaction : IDisposable
             else owner.Dispose();
             throw;
         }
+    }
+
+    private static void ArchiveResolvedTransactions(string target, string updates)
+    {
+        foreach (string transaction in Directory.GetFileSystemEntries(updates, TransactionPrefix + "*"))
+        {
+            string name = Path.GetFileName(transaction);
+            try
+            {
+                ValidateNoReparse(transaction);
+                if (!name.StartsWith(TransactionPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    !Guid.TryParseExact(name[TransactionPrefix.Length..], "N", out _) ||
+                    !Directory.Exists(transaction))
+                    throw new InvalidDataException("The recovery folder is unrecognized.");
+
+                using var journal = JsonDocument.Parse(ReadBoundedText(
+                    Child(transaction, "transaction.json"), MaximumJournalBytes));
+                JsonElement record = journal.RootElement;
+                if (record.GetProperty("format").GetInt32() != 1 ||
+                    !Paths.Equals(record.GetProperty("targetRoot").GetString(), target))
+                    throw new InvalidDataException("The journal does not match this portable folder.");
+
+                string phase = record.GetProperty("state").GetString();
+                JsonElement changes = record.GetProperty("changes");
+                bool beforeApply = (phase is "staging" or "prepared") &&
+                    changes.GetArrayLength() == 0 &&
+                    !Directory.Exists(Child(transaction, "backup")) &&
+                    !File.Exists(Child(transaction, "backup"));
+                bool verified = phase switch
+                {
+                    "committed" => InstalledFilesMatchJournal(target, changes, committed: true),
+                    // A worker can stop after replacing the last file and before
+                    // recording the commit. Verify either complete snapshot.
+                    "applying" => InstalledFilesMatchJournal(target, changes, committed: false) ||
+                        InstalledFilesMatchJournal(target, changes, committed: true),
+                    "rolled-back" or "recovery-required" =>
+                        InstalledFilesMatchJournal(target, changes, committed: false),
+                    _ => beforeApply,
+                };
+                if (!verified)
+                    throw new InvalidDataException("The previous files could not be verified.");
+
+                // Keep the journal and backups available without blocking future attempts.
+                string archive = Child(updates, ArchivedTransactionPrefix +
+                    name[TransactionPrefix.Length..] + GetArchiveVersionSuffix(target));
+                Directory.Move(transaction, archive);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+            {
+                throw new IOException($"An earlier portable update requires inspection. Keep Updates\\{name} " +
+                    $"and share its transaction.json for diagnosis. {ex.Message}", ex);
+            }
+        }
+    }
+
+    private static string GetArchiveVersionSuffix(string target)
+    {
+        // Retain against the version whose files we verified. Older portable
+        // copies without a numeric marker can still recover and keep the archive.
+        try
+        {
+            string marker = Child(target, "DS4Windows.release");
+            ValidateNoReparse(marker);
+            string release = ReadBoundedText(marker, 256).TrimEnd('\r', '\n');
+            if (Version.TryParse(release, out var version) && version.Build >= 0 &&
+                version.Revision == -1 && version.ToString(3) == release)
+                return "-" + release;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
+        return "";
+    }
+
+    private static bool InstalledFilesMatchJournal(string target, JsonElement changes, bool committed)
+    {
+        if (changes.GetArrayLength() is <= 0 or > MaximumEntries * 2 + 1)
+            return false;
+
+        var paths = new HashSet<string>(Paths);
+        foreach (JsonElement change in changes.EnumerateArray())
+        {
+            string relative = change.GetProperty("path").GetString();
+            ValidateRelative(relative, allowManifest: true);
+            if (!paths.Add(relative))
+                return false;
+
+            bool existed = change.GetProperty("existed").GetBoolean();
+            string previous = change.GetProperty("previousSha256").GetString();
+            string package = change.GetProperty("packageSha256").GetString();
+            if (existed != (previous != null))
+                return false;
+
+            string destination = Child(target, relative);
+            ValidateNoReparse(destination);
+            string expected = committed ? package : previous;
+            if (Directory.Exists(destination) || File.Exists(destination) != (expected != null) ||
+                (expected != null && !Paths.Equals(NormalizeHash(expected), HashFile(destination))))
+                return false;
+        }
+        return paths.Contains(ManifestName);
     }
 
     internal void Apply(string customExeBaseName = null, string installedExe = null)
@@ -438,10 +539,9 @@ internal sealed class PortablePackageTransaction : IDisposable
         string text = JsonSerializer.Serialize(new { format = 1, targetRoot = TargetRoot, state = nextState,
             changes = changes.Select(c => new { path = c.Relative, existed = c.Existed,
                 previousSha256 = c.OriginalHash, packageSha256 = c.NewHash }) });
-        using var output = new FileStream(journal, FileMode.Create, FileAccess.Write, FileShare.None);
-        byte[] bytes = StrictUtf8.GetBytes(text);
-        output.Write(bytes);
-        output.Flush(true);
+        string pending = Path.Combine(TransactionRoot, "transaction-" + Guid.NewGuid().ToString("N") + ".new");
+        WriteTextNew(pending, text);
+        File.Move(pending, journal, overwrite: true);
         state = nextState;
     }
 
