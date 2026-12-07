@@ -116,6 +116,16 @@ public sealed class PortableUpdateOrchestrationTests
     }
 
     [TestMethod]
+    public async Task PipelineRecoversEarlierTransactionBeforeReadingInstalledIdentity()
+    {
+        var ops = new FakeOperations { EarlierTransaction = true };
+        await PortableUpdateCoordinator.ExecuteAsync(Request(), ops, null, CancellationToken.None);
+        CollectionAssert.AreEqual(new[] { "validate", "wait", "recover", "installed", "fetch",
+            "download", "prepare", "staged", "wait", "validate", "installed", "apply", "installed", "dispose" },
+            ops.Events);
+    }
+
+    [TestMethod]
     public async Task PipelinePassesOnlyConfirmedCustomBasenameToTransaction()
     {
         var ops = new FakeOperations();
@@ -404,6 +414,13 @@ public sealed class PortableUpdateOrchestrationTests
         }
         public string StagedRoot => "fake-stage";
         public string ValidateRoot(string target) { Events.Add("validate"); return target; }
+        internal bool EarlierTransaction { get; set; }
+        public bool HasEarlierTransaction(string target) => EarlierTransaction;
+        public void RecoverEarlierTransactions(string target)
+        {
+            Events.Add("recover");
+            EarlierTransaction = false;
+        }
         public PortableInstalledIdentity ReadIdentity(string root, string launchExe)
         {
             IdentityExecutables.Add(launchExe);
