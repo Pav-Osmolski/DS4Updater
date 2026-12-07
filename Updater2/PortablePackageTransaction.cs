@@ -31,6 +31,7 @@ internal sealed class PortablePackageTransaction : IDisposable
     private readonly bool splitPackage;
     private readonly FileStream transactionLock;
     private readonly List<string> createdDirectories = new();
+    private readonly Dictionary<string, string> forwardRepairs = new(Paths);
     private string state = "prepared";
     private bool disposed, applyAttempted;
 
@@ -55,7 +56,7 @@ internal sealed class PortablePackageTransaction : IDisposable
     }
 
     internal static PortablePackageTransaction Prepare(string targetRoot, string archivePath,
-        string expectedSha256, string expectedTag)
+        string expectedSha256, string expectedTag, string installedExe = null)
     {
         string target = ValidateTargetRoot(targetRoot);
         ValidateTag(expectedTag);
@@ -97,18 +98,15 @@ internal sealed class PortablePackageTransaction : IDisposable
         string updates = Child(target, "Updates");
         ValidateNoReparse(updates);
         Directory.CreateDirectory(updates);
-        string lockPath = Path.Combine(updates, ".portable-update.lock");
-        ValidateNoReparse(lockPath);
-        if (File.Exists(lockPath) && new FileInfo(lockPath).Length != 0)
-            throw new IOException("An unrecognized portable-update lock file already exists.");
-        FileStream owner = new(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        FileStream owner = AcquireUpdateLock(updates);
         PortablePackageTransaction plan = null;
         try
         {
-            ArchiveResolvedTransactions(target, updates);
             string transaction = Path.Combine(updates, TransactionPrefix + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(transaction);
             plan = new PortablePackageTransaction(target, transaction, owner, previous, oldHash, splitPackage);
+            ArchiveResolvedTransactions(target, updates, installedExe: installedExe,
+                forwardRepairs: plan.forwardRepairs);
+            Directory.CreateDirectory(transaction);
             Directory.CreateDirectory(plan.StagedRoot);
             plan.WriteJournal("staging", Array.Empty<Change>());
             foreach (var entry in files)
@@ -139,7 +137,36 @@ internal sealed class PortablePackageTransaction : IDisposable
         }
     }
 
-    private static void ArchiveResolvedTransactions(string target, string updates)
+    private static FileStream AcquireUpdateLock(string updates)
+    {
+        string lockPath = Child(updates, ".portable-update.lock");
+        ValidateNoReparse(lockPath);
+        if (File.Exists(lockPath) && new FileInfo(lockPath).Length != 0)
+            throw new IOException("An unrecognized portable-update lock file already exists.");
+        return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    internal static bool HasEarlierTransaction(string target)
+    {
+        string updates = Child(target, "Updates");
+        ValidateNoReparse(updates);
+        return Directory.Exists(updates) &&
+            Directory.EnumerateFileSystemEntries(updates, TransactionPrefix + "*").Any();
+    }
+
+    // The isolated worker calls this only after checking that the app and its
+    // helpers have exited. Staging alone cannot authorize writes to live files.
+    internal static void RecoverEarlierTransactions(string target, string installedExe = null)
+    {
+        target = ValidateTargetRoot(target);
+        string updates = Child(target, "Updates");
+        ValidateNoReparse(updates);
+        using FileStream owner = AcquireUpdateLock(updates);
+        ArchiveResolvedTransactions(target, updates, allowRollback: true, installedExe: installedExe);
+    }
+
+    private static void ArchiveResolvedTransactions(string target, string updates, bool allowRollback = false,
+        string installedExe = null, Dictionary<string, string> forwardRepairs = null)
     {
         foreach (string transaction in Directory.GetFileSystemEntries(updates, TransactionPrefix + "*"))
         {
@@ -152,8 +179,9 @@ internal sealed class PortablePackageTransaction : IDisposable
                     !Directory.Exists(transaction))
                     throw new InvalidDataException("The recovery folder is unrecognized.");
 
-                using var journal = JsonDocument.Parse(ReadBoundedText(
-                    Child(transaction, "transaction.json"), MaximumJournalBytes));
+                var journalSnapshot = ReadBoundedTextSnapshot(
+                    Child(transaction, "transaction.json"), MaximumJournalBytes);
+                using var journal = JsonDocument.Parse(journalSnapshot.Text);
                 JsonElement record = journal.RootElement;
                 if (record.GetProperty("format").GetInt32() != 1 ||
                     !Paths.Equals(record.GetProperty("targetRoot").GetString(), target))
@@ -177,12 +205,24 @@ internal sealed class PortablePackageTransaction : IDisposable
                     _ => beforeApply,
                 };
                 if (!verified)
-                    throw new InvalidDataException("The previous files could not be verified.");
+                {
+                    if (installedExe != null && (phase is "applying" or "recovery-required" or "committed" or "rolled-back") &&
+                        HasKnownInstalledIdentity(target, installedExe, changes))
+                    {
+                        // Leave the older transaction in place until the next
+                        // verified package has passed preflight and backed up
+                        // the files it is going to replace.
+                        forwardRepairs?.Add(transaction, journalSnapshot.Sha256);
+                        continue;
+                    }
+                    if (allowRollback && (phase is "applying" or "recovery-required"))
+                        RestoreMixedSnapshot(target, transaction, changes);
+                    else
+                        throw new InvalidDataException("The previous files could not be verified.");
+                }
 
                 // Keep the journal and backups available without blocking future attempts.
-                string archive = Child(updates, ArchivedTransactionPrefix +
-                    name[TransactionPrefix.Length..] + GetArchiveVersionSuffix(target));
-                Directory.Move(transaction, archive);
+                ArchiveTransaction(transaction, GetArchiveVersionSuffix(target));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                 InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
@@ -191,6 +231,41 @@ internal sealed class PortablePackageTransaction : IDisposable
                     $"and share its transaction.json for diagnosis. {ex.Message}", ex);
             }
         }
+    }
+
+    private static void ArchiveTransaction(string transaction, string versionSuffix)
+    {
+        string archive = Child(Path.GetDirectoryName(transaction), ArchivedTransactionPrefix +
+            Path.GetFileName(transaction)[TransactionPrefix.Length..] + versionSuffix);
+        Directory.Move(transaction, archive);
+    }
+
+    private static bool HasKnownInstalledIdentity(string target, string installedExe, JsonElement changes)
+    {
+        PortableUpdateProcessGuard.ValidateCustomExeName(installedExe);
+        Dictionary<string, RecoveryFile> files = ReadRecoveryFiles(changes);
+        if (!files.TryGetValue(ManifestName, out RecoveryFile manifest)) return false;
+        var ownership = ReadBoundedTextSnapshot(Child(target, ManifestName), 1024 * 1024);
+        bool matchesPrevious = Paths.Equals(ownership.Sha256, manifest.PreviousHash);
+        bool matchesPackage = Paths.Equals(ownership.Sha256, manifest.PackageHash);
+        if (!matchesPrevious && !matchesPackage) return false;
+        HashSet<string> owned = ParseManifest(ownership.Text);
+        string prefix = PortableApplicationFiles.UsesSplitPackage(owned) ? "Runtime/" : "";
+        // Bind the live executable and layout to the same recorded release.
+        // Ordinary update ownership checks still apply to every other file.
+        foreach (string path in new[] { MarkerName, "DS4Windows.release", installedExe,
+                     prefix + "DS4Windows.dll", prefix + "DS4Windows.deps.json",
+                     prefix + "DS4Windows.runtimeconfig.json" })
+        {
+            if (!owned.Contains(path) || !files.TryGetValue(path, out RecoveryFile file)) return false;
+            string destination = Child(target, path);
+            ValidateNoReparse(destination);
+            if (!File.Exists(destination)) return false;
+            string current = HashFile(destination);
+            matchesPrevious &= Paths.Equals(current, file.PreviousHash);
+            matchesPackage &= Paths.Equals(current, file.PackageHash);
+        }
+        return matchesPrevious || matchesPackage;
     }
 
     private static string GetArchiveVersionSuffix(string target)
@@ -239,6 +314,121 @@ internal sealed class PortablePackageTransaction : IDisposable
         return paths.Contains(ManifestName);
     }
 
+    private sealed record RecoveryFile(string Relative, string PreviousHash, string PackageHash);
+
+    private static Dictionary<string, RecoveryFile> ReadRecoveryFiles(JsonElement changes)
+    {
+        if (changes.GetArrayLength() is <= 0 or > MaximumEntries * 2 + 1)
+            throw new InvalidDataException("The recovery journal has an invalid file count.");
+
+        var files = new Dictionary<string, RecoveryFile>(Paths);
+        foreach (JsonElement item in changes.EnumerateArray())
+        {
+            string path = item.GetProperty("path").GetString();
+            ValidateRelative(path, allowManifest: true);
+            string previous = item.GetProperty("previousSha256").GetString();
+            string package = item.GetProperty("packageSha256").GetString();
+            if ((previous != null) != item.GetProperty("existed").GetBoolean() ||
+                !files.TryAdd(path, new RecoveryFile(path,
+                    previous == null ? null : NormalizeHash(previous),
+                    package == null ? null : NormalizeHash(package))))
+                throw new InvalidDataException("The recovery journal contains an invalid entry: " + path);
+        }
+        ValidateComponentCasing(files.Keys);
+        return files;
+    }
+
+    private static void RestoreMixedSnapshot(string target, string transaction, JsonElement changes)
+    {
+        Dictionary<string, RecoveryFile> files = ReadRecoveryFiles(changes);
+        if (!files.TryGetValue(ManifestName, out RecoveryFile manifest) ||
+            manifest.PreviousHash == null || manifest.PackageHash == null)
+            throw new InvalidDataException("The recovery journal has no ownership snapshot.");
+
+        string backupRoot = Child(transaction, "backup");
+        HashSet<string> previousOwnership = ReadRecoveryOwnership(
+            Child(backupRoot, ManifestName), manifest.PreviousHash);
+        HashSet<string> packageOwnership = ReadRecoveryOwnership(
+            Child(transaction, "installed-manifest.txt"), manifest.PackageHash);
+        if (!previousOwnership.All(files.ContainsKey) || !packageOwnership.All(files.ContainsKey))
+            throw new InvalidDataException("The recovery journal is missing managed files.");
+
+        var toRestore = new List<RecoveryFile>();
+        var pins = new Dictionary<string, FileStream>(Paths);
+        try
+        {
+            foreach (RecoveryFile file in files.Values)
+            {
+                string destination = Child(target, file.Relative);
+                ValidateNoReparse(destination);
+                if (Directory.Exists(destination))
+                    throw new IOException("A directory occupies a recovery file path: " + file.Relative);
+                string current = File.Exists(destination) ? HashFile(destination) : null;
+                if (Paths.Equals(current, file.PreviousHash)) continue;
+                if (!Paths.Equals(current, file.PackageHash))
+                    throw new IOException("The current file matches neither saved version: " + file.Relative);
+                if (!Paths.Equals(file.Relative, ManifestName) &&
+                    ((file.PreviousHash != null && !previousOwnership.Contains(file.Relative)) ||
+                     (file.PackageHash != null && !packageOwnership.Contains(file.Relative))))
+                    throw new InvalidDataException("Recovery could not verify ownership of: " + file.Relative);
+                if (file.PreviousHash != null)
+                {
+                    string backup = Child(backupRoot, file.Relative);
+                    ValidateNoReparse(backup);
+                    if (!File.Exists(backup) || !Paths.Equals(HashFile(backup), file.PreviousHash))
+                        throw new InvalidDataException("A required backup is missing or changed: " + file.Relative);
+                }
+                if (current != null)
+                {
+                    var pin = new FileStream(destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    pins.Add(file.Relative, pin);
+                    if (!Paths.Equals(HashStream(pin), current))
+                        throw new IOException("A destination changed during recovery: " + file.Relative);
+                }
+                toRestore.Add(file);
+            }
+
+            // Keep the manifest last, and leave the original journal in place
+            // until all files verify so another attempt can resume a partial rollback.
+            foreach (RecoveryFile file in toRestore.OrderBy(f => Paths.Equals(f.Relative, ManifestName)))
+            {
+                if (pins.Remove(file.Relative, out FileStream pin)) pin.Dispose();
+                string destination = Child(target, file.Relative);
+                RequireFileSnapshot(destination, file.PackageHash,
+                    "A destination changed during recovery: " + file.Relative);
+                if (file.PreviousHash == null)
+                    File.Delete(destination);
+                else
+                    ReplaceFromVerifiedCopy(target, Child(backupRoot, file.Relative),
+                        file.Relative, file.PreviousHash, file.PackageHash != null,
+                        beforePublish: () => RequireFileSnapshot(destination, file.PackageHash,
+                            "A destination changed during recovery: " + file.Relative));
+            }
+            if (!InstalledFilesMatchJournal(target, changes, committed: false))
+                throw new IOException("The restored files could not be verified.");
+        }
+        finally
+        {
+            foreach (FileStream pin in pins.Values) pin.Dispose();
+        }
+    }
+
+    private static HashSet<string> ReadRecoveryOwnership(string path, string expectedHash)
+    {
+        var snapshot = ReadBoundedTextSnapshot(path, 1024 * 1024);
+        if (!Paths.Equals(snapshot.Sha256, expectedHash))
+            throw new InvalidDataException("A saved ownership manifest did not match the journal.");
+        return ParseManifest(snapshot.Text);
+    }
+
+    private static void RequireFileSnapshot(string path, string expectedHash, string error)
+    {
+        ValidateNoReparse(path);
+        if (Directory.Exists(path) || File.Exists(path) != (expectedHash != null) ||
+            (expectedHash != null && !Paths.Equals(HashFile(path), expectedHash)))
+            throw new IOException(error);
+    }
+
     internal void Apply(string customExeBaseName = null, string installedExe = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -247,6 +437,15 @@ internal sealed class PortablePackageTransaction : IDisposable
         ValidateTargetRoot(TargetRoot);
         if (!Paths.Equals(previousManifestHash, HashFile(Child(TargetRoot, ManifestName))))
             throw new IOException("The installed ownership manifest changed after preparation.");
+        foreach (var recovery in forwardRepairs)
+        {
+            var snapshot = ReadBoundedTextSnapshot(Child(recovery.Key, "transaction.json"), MaximumJournalBytes);
+            using var journal = JsonDocument.Parse(snapshot.Text);
+            if (!Paths.Equals(recovery.Value, snapshot.Sha256) ||
+                !HasKnownInstalledIdentity(TargetRoot, installedExe, journal.RootElement.GetProperty("changes")))
+                throw new IOException("The earlier transaction or the installed release changed after preparation.");
+        }
+        string recoveryVersionSuffix = forwardRepairs.Count == 0 ? "" : GetArchiveVersionSuffix(TargetRoot);
         foreach (var payload in payloadHashes)
             if (!Paths.Equals(payload.Value, HashFile(Child(StagedRoot, payload.Key))))
                 throw new InvalidDataException("A staged payload changed after verification: " + payload.Key);
@@ -317,6 +516,8 @@ internal sealed class PortablePackageTransaction : IDisposable
                     throw new IOException("The recovery backup failed verification: " + change.Relative);
             }
             WriteJournal("applying", changes);
+            foreach (string recovery in forwardRepairs.Keys)
+                ArchiveTransaction(recovery, recoveryVersionSuffix);
             foreach (Change change in changes)
             {
                 if (locks.Remove(change.Relative, out FileStream pin)) pin.Dispose();
@@ -390,13 +591,9 @@ internal sealed class PortablePackageTransaction : IDisposable
 
     private void RequireUnchangedDestination(Change change, bool applied)
     {
-        string destination = Child(TargetRoot, change.Relative);
-        ValidateNoReparse(destination);
-        bool shouldExist = applied ? change.Source != null : change.Existed;
-        string expectedHash = applied ? change.NewHash : change.OriginalHash;
-        if (Directory.Exists(destination) || File.Exists(destination) != shouldExist ||
-            (shouldExist && !Paths.Equals(expectedHash, HashFile(destination))))
-            throw new IOException("A portable destination changed during the update; its current contents were preserved: " + change.Relative);
+        RequireFileSnapshot(Child(TargetRoot, change.Relative),
+            applied ? change.NewHash : change.OriginalHash,
+            "A portable destination changed during the update; its current contents were preserved: " + change.Relative);
     }
 
     private Dictionary<string, string> SnapshotLegacyAliasAdoption(HashSet<string> aliases, string name, string installedExe)
@@ -501,10 +698,15 @@ internal sealed class PortablePackageTransaction : IDisposable
     }
 
     private void ReplaceFromVerifiedCopy(string source, string relative, string expectedHash, bool overwrite)
+        => ReplaceFromVerifiedCopy(TargetRoot, source, relative, expectedHash, overwrite, createdDirectories);
+
+    private static void ReplaceFromVerifiedCopy(string target, string source, string relative,
+        string expectedHash, bool overwrite, List<string> createdDirectories = null,
+        Action beforePublish = null)
     {
         ValidateNoReparse(source);
-        string destination = Child(TargetRoot, relative);
-        EnsureTargetDirectories(Path.GetDirectoryName(destination));
+        string destination = Child(target, relative);
+        EnsureTargetDirectories(target, Path.GetDirectoryName(destination), createdDirectories);
         ValidateNoReparse(destination);
         string temporary = Path.Combine(Path.GetDirectoryName(destination), ".ds4w-new-" + Guid.NewGuid().ToString("N"));
         try
@@ -517,19 +719,20 @@ internal sealed class PortablePackageTransaction : IDisposable
             }
             if (!Paths.Equals(expectedHash, HashFile(temporary))) throw new IOException("Copy verification failed: " + relative);
             ValidateNoReparse(destination);
+            beforePublish?.Invoke();
             File.Move(temporary, destination, overwrite);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    private void EnsureTargetDirectories(string directory)
+    private static void EnsureTargetDirectories(string target, string directory, List<string> createdDirectories)
     {
         ValidateNoReparse(directory);
         if (Directory.Exists(directory)) return;
-        if (!AtOrBelow(directory, TargetRoot)) throw new IOException("Target directory escaped the portable root.");
-        EnsureTargetDirectories(Path.GetDirectoryName(directory));
+        if (!AtOrBelow(directory, target)) throw new IOException("Target directory escaped the portable root.");
+        EnsureTargetDirectories(target, Path.GetDirectoryName(directory), createdDirectories);
         Directory.CreateDirectory(directory);
-        createdDirectories.Add(directory);
+        createdDirectories?.Add(directory);
     }
 
     private void WriteJournal(string nextState, IEnumerable<Change> changes)

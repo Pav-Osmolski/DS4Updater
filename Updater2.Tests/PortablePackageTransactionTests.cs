@@ -416,6 +416,96 @@ public sealed class PortablePackageTransactionTests
     }
 
     [TestMethod]
+    public void RecoveryRestoresOnlyKnownPackageBytesBeforeTheNextUpdate()
+    {
+        using var f = new Fixture();
+        const string newFile = "extras/new-runtime.bin";
+        const string retiredFile = "extras/retired-runtime.bin";
+        f.Payload.Add(newFile, Bytes("new runtime"));
+        f.OwnOldFile(retiredFile, "old runtime");
+        f.BuildArchive();
+        f.WriteUser("Profiles/My profile.xml", "keep me");
+        string recovery = SimulateInterruptedApply(f);
+        File.Delete(Path.Combine(f.Target, retiredFile));
+        File.WriteAllBytes(Path.Combine(f.Target, newFile), f.Payload[newFile]);
+
+        PortablePackageTransaction.RecoverEarlierTransactions(f.Target);
+
+        Assert.AreEqual("old app", File.ReadAllText(Path.Combine(f.Target, "DS4Windows.deps.json")));
+        Assert.AreEqual("old runtime", File.ReadAllText(Path.Combine(f.Target, retiredFile)));
+        Assert.IsFalse(File.Exists(Path.Combine(f.Target, newFile)));
+        Assert.AreEqual("keep me", File.ReadAllText(Path.Combine(f.Target, "Profiles/My profile.xml")));
+        Assert.IsFalse(Directory.Exists(recovery));
+        Assert.AreEqual(1, Directory.GetDirectories(Path.Combine(f.Target, "Updates"), "portable-recovery-*").Length);
+        using var retry = f.Prepare();
+        retry.Apply();
+        CollectionAssert.AreEqual(f.Payload[newFile], File.ReadAllBytes(Path.Combine(f.Target, newFile)));
+    }
+
+    [DataTestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void RecoveryChecksAllFilesBeforeWritingAnything(bool corruptBackup)
+    {
+        using var f = new Fixture();
+        string recovery = SimulateInterruptedApply(f);
+        string deps = Path.Combine(f.Target, "DS4Windows.deps.json");
+        string runtime = Path.Combine(f.Target, "DS4Windows.runtimeconfig.json");
+        if (corruptBackup)
+            File.WriteAllText(Path.Combine(recovery, "backup/DS4Windows.deps.json"), "corrupt backup");
+        else
+            File.WriteAllText(runtime, "user-modified runtime");
+
+        var failure = Assert.ThrowsException<IOException>(() =>
+            PortablePackageTransaction.RecoverEarlierTransactions(f.Target));
+        StringAssert.Contains(failure.Message, corruptBackup ? "required backup" : "neither saved version");
+        CollectionAssert.AreEqual(f.Payload["DS4Windows.deps.json"], File.ReadAllBytes(deps));
+        Assert.IsTrue(File.Exists(Path.Combine(recovery, "transaction.json")));
+    }
+
+    private static string SimulateInterruptedApply(Fixture f)
+    {
+        using var plan = f.Prepare();
+        string recovery = plan.TransactionRoot;
+        plan.BeforeMutationForTesting = (path, rollback) =>
+        {
+            if (rollback || path == "DS4Windows.dll") throw new IOException("simulated interrupted update");
+        };
+        Assert.ThrowsException<IOException>(() => plan.Apply());
+        Assert.IsTrue(plan.RecoveryRequired);
+        string journal = Path.Combine(recovery, "transaction.json");
+        File.WriteAllText(journal, File.ReadAllText(journal)
+            .Replace("\"recovery-required\"", "\"applying\"", StringComparison.Ordinal));
+        return recovery;
+    }
+
+    [TestMethod]
+    public void ForwardUpdateRepairsChangedManagedFileWithARecordedInstalledIdentity()
+    {
+        using var f = new Fixture();
+        const string managed = "extras/managed.bin";
+        const string untouched = "Profiles/User.xml";
+        f.Payload.Add(managed, Bytes("incoming package file"));
+        f.OwnOldFile(managed, "old file");
+        f.BuildArchive();
+        f.WriteUser(untouched, "profile");
+        string earlier = SimulateInterruptedApply(f);
+        // Keep the previous identity exact, with a damaged non-identity file.
+        File.WriteAllText(Path.Combine(f.Target, "DS4Windows.deps.json"), "old app");
+        File.WriteAllText(Path.Combine(f.Target, managed), "unrecognized contents");
+        PortablePackageTransaction.RecoverEarlierTransactions(f.Target, "DS4Windows.exe");
+        Assert.IsTrue(Directory.Exists(earlier), "Retain the journal until the next verified package is ready.");
+
+        using var retry = PortablePackageTransaction.Prepare(f.Target, f.Archive,
+            Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f.Archive))), Fixture.Tag, "DS4Windows.exe");
+        Assert.IsTrue(Directory.Exists(earlier));
+        retry.Apply(installedExe: "DS4Windows.exe");
+        Assert.IsFalse(Directory.Exists(earlier));
+        Assert.AreEqual("incoming package file", File.ReadAllText(Path.Combine(f.Target, managed)));
+        Assert.AreEqual("profile", File.ReadAllText(Path.Combine(f.Target, untouched)));
+    }
+
+    [TestMethod]
     public void ResolvedRecoveryIsRetainedAgainstTheVerifiedInstalledRelease()
     {
         using var f = new Fixture();

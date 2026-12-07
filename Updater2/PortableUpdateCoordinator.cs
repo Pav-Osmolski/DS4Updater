@@ -22,6 +22,8 @@ internal interface IPortablePreparedPackage : IDisposable
 internal interface IPortableUpdateOperations
 {
     string ValidateRoot(string target);
+    bool HasEarlierTransaction(string target);
+    void RecoverEarlierTransactions(string target);
     PortableInstalledIdentity ReadIdentity(string root, string launchExe);
     Task<GitHubRelease> FetchReleaseAsync(string exactTag, CancellationToken cancellation);
     Task<byte[]> DownloadBuildReceiptAsync(GitHubReleaseAsset asset, CancellationToken cancellation);
@@ -46,6 +48,14 @@ internal static class PortableUpdateCoordinator
         if (!string.Equals(target, request.TargetDirectory, StringComparison.OrdinalIgnoreCase))
             throw new IOException("The selected portable root changed.");
         cancellation.ThrowIfCancellationRequested();
+        if (operations.HasEarlierTransaction(target))
+        {
+            progress?.Report(new("Waiting for DS4Windows to close before checking the earlier update…"));
+            await operations.WaitForQuiescenceAsync(request, cancellation).ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            progress?.Report(new("Checking and recovering the earlier portable update…", Applying: true));
+            operations.RecoverEarlierTransactions(target);
+        }
         PortableInstalledIdentity installed = operations.ReadIdentity(target, request.InstalledExe);
         progress?.Report(new("Checking the exact requested release…"));
         GitHubRelease release = await operations.FetchReleaseAsync(request.ReleaseTag, cancellation).ConfigureAwait(false);
@@ -122,6 +132,11 @@ internal sealed class PortableUpdateOperations : IPortableUpdateOperations, IDis
     }
 
     public string ValidateRoot(string target) => PortableUpdateProcessGuard.ValidateTargetRoot(target);
+
+    public bool HasEarlierTransaction(string target) => PortablePackageTransaction.HasEarlierTransaction(target);
+
+    public void RecoverEarlierTransactions(string target) =>
+        PortablePackageTransaction.RecoverEarlierTransactions(target, worker?.Request.InstalledExe);
 
     public PortableInstalledIdentity ReadIdentity(string root, string launchExe) => ReadInstalledIdentity(root, launchExe);
 
@@ -274,7 +289,8 @@ internal sealed class PortableUpdateOperations : IPortableUpdateOperations, IDis
     }
 
     public IPortablePreparedPackage Prepare(string target, string archive, string digest, string tag) =>
-        new PreparedPackage(PortablePackageTransaction.Prepare(target, archive, digest, tag), worker?.Request.InstalledExe);
+        new PreparedPackage(PortablePackageTransaction.Prepare(target, archive, digest, tag,
+            worker?.Request.InstalledExe), worker?.Request.InstalledExe);
 
     public async Task WaitForQuiescenceAsync(PortableUpdateRequest request, CancellationToken cancellation)
     {

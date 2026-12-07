@@ -65,11 +65,8 @@ internal sealed class PortableUpdateWindow : Window
         var reporting = new Progress<PortableUpdateProgress>(update =>
         {
             status.Text = update.Message;
-            if (update.Applying)
-            {
-                applying = true;
-                closeButton.IsEnabled = false;
-            }
+            applying = update.Applying;
+            closeButton.IsEnabled = !applying && !cancellation.IsCancellationRequested;
         });
         try
         {
