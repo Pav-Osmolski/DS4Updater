@@ -5,8 +5,10 @@ continuing [hbashton's updater](https://github.com/hbashton/DS4Updater) and earl
 
 ## Use
 
-DS4Windows downloads and launches its matching updater when needed. For manual
-app updates, download from [DS4Windows Releases](https://github.com/Pav-Osmolski/DS4Windows/releases).
+For routine updates, open **Settings → Updates & tools** in DS4Windows. The app
+downloads and launches the matching updater when needed. For manual updates,
+download the full app package from [DS4Windows Releases](https://github.com/Pav-Osmolski/DS4Windows/releases).
+If a portable update is interrupted, follow the [recovery guide](docs/README.md#recover-an-interrupted-portable-update).
 Standalone updater downloads are on [DS4Updater Releases](https://github.com/Pav-Osmolski/DS4Updater/releases):
 `DS4Updater.exe` for x64 and `DS4Updater_x86.exe` for x86. The current DS4Windows
 VIIPER packages require Windows x64; an x86 updater does not add x86 app support.
