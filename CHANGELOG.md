@@ -4,6 +4,8 @@ Release history for the Pav-Osmolski DS4Updater fork.
 
 ## Unreleased
 
+## [2.0.13](https://github.com/Pav-Osmolski/DS4Updater/releases/tag/v2.0.13)
+
 - Let installed DS4Windows updates reopen the verified app in the initiating user's session when requested. Setup still handles approval and required restarts. Thanks to [u/KirkyV](https://www.reddit.com/user/KirkyV/) for the request.
 
 ## [2.0.12](https://github.com/Pav-Osmolski/DS4Updater/releases/tag/v2.0.12)
