@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -55,7 +56,13 @@ internal sealed class ManagedUpdateWindow : Window
     {
         Loaded -= RunUpdate;
         cancellation.CancelAfter(TimeSpan.FromMinutes(15));
-        bool setupOpened = false;
+        bool closeOnSuccess = false;
+        // The out-of-cache updater normally keeps the initiating user's token.
+        // An explicitly elevated updater must use Setup's manual completion.
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        var effectiveRequest = request.ReopenAfterUpdate &&
+            new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
+            ? request with { ReopenAfterUpdate = false } : request;
         var reporting = new Progress<PortableUpdateProgress>(update =>
         {
             status.Text = update.Message;
@@ -64,16 +71,26 @@ internal sealed class ManagedUpdateWindow : Window
         try
         {
             using var operations = new ManagedUpdateOperations(validateRegisteredRoot);
-            PortableReleaseIdentity release = await Task.Run(() => ManagedUpdateCoordinator.ExecuteAsync(
-                request, operations, reporting, cancellation.Token));
-            setupOpened = release != null;
-            status.Text = setupOpened ? "Setup opened. Follow its instructions to complete the update." :
-                "Your DS4Windows installation is up to date on its update channel.";
+            ManagedUpdateOutcome outcome = await Task.Run(() => ManagedUpdateCoordinator.ExecuteAsync(
+                effectiveRequest, operations, reporting, cancellation.Token));
+            closeOnSuccess = outcome is ManagedUpdateOutcome.SetupOpened or ManagedUpdateOutcome.Reopened;
+            status.Text = outcome switch
+            {
+                ManagedUpdateOutcome.UpToDate => "Your DS4Windows installation is up to date on its update channel.",
+                ManagedUpdateOutcome.RestartRequired => "Restart Windows before reopening DS4Windows.",
+                ManagedUpdateOutcome.Canceled => "Setup was canceled.",
+                _ => status.Text,
+            };
         }
         catch (OperationCanceledException) { status.Text = "Update preparation canceled. Your installed files have not been changed."; }
         catch (Win32Exception error) when (error.NativeErrorCode == 1223)
         { status.Text = "Setup was canceled. Your installed files have not been changed."; }
-        catch (Exception error) { status.Text = "Setup could not be opened safely. Your installed files have not been changed.\n\n" + error.Message; }
+        catch (Exception error)
+        {
+            status.Text = launching && effectiveRequest.ReopenAfterUpdate
+                ? "Automatic reopening could not finish.\n\n" + error.Message
+                : "Setup could not be opened safely. Your installed files have not been changed.\n\n" + error.Message;
+        }
         finally
         {
             busy = false;
@@ -82,9 +99,7 @@ internal sealed class ManagedUpdateWindow : Window
             closeButton.IsEnabled = true;
             closeButton.Content = "Close";
         }
-        // Release the installed updater image before MSI replaces it. Opening
-        // Setup is not an installation-success signal and never relaunches DS4.
-        if (setupOpened) Close();
+        if (closeOnSuccess) Close();
     }
 
     private void Cancel()

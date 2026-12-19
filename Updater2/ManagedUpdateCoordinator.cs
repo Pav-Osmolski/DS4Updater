@@ -24,7 +24,17 @@ internal interface IManagedUpdateOperations
     Task<GitHubRelease> FetchReleaseAsync(string tag, bool prerelease, CancellationToken cancellation);
     Task<byte[]> DownloadReceiptAsync(GitHubReleaseAsset asset, CancellationToken cancellation);
     Task<string> DownloadInstallerAsync(GitHubReleaseAsset asset, CancellationToken cancellation);
-    void LaunchVerifiedInstaller(string path, PortableReleaseIdentity release);
+    Task<int?> RunVerifiedInstallerAsync(string path, PortableReleaseIdentity release, bool finishAutomatically);
+    void ReopenApplication(ManagedUpdateRequest request, PortableReleaseIdentity release);
+}
+
+internal enum ManagedUpdateOutcome
+{
+    UpToDate,
+    SetupOpened,
+    Reopened,
+    RestartRequired,
+    Canceled
 }
 
 // Installed copies go through the existing installer and its rollback/process
@@ -49,7 +59,7 @@ internal static class ManagedUpdateCoordinator
         return candidates[0];
     }
 
-    internal static async Task<PortableReleaseIdentity> ExecuteAsync(ManagedUpdateRequest request,
+    internal static async Task<ManagedUpdateOutcome> ExecuteAsync(ManagedUpdateRequest request,
         IManagedUpdateOperations operations, IProgress<PortableUpdateProgress> progress, CancellationToken cancellation)
     {
         ValidateRoot(request, operations);
@@ -64,7 +74,7 @@ internal static class ManagedUpdateCoordinator
             throw new InvalidDataException("The release does not match the requested published update.");
         if (!ReleaseChannelPolicy.ShouldUpdate(release, installed.FileVersion, prerelease, installed.ReleaseTag))
         {
-            if (request.ReleaseTag is null) return null;
+            if (request.ReleaseTag is null) return ManagedUpdateOutcome.UpToDate;
             throw new InvalidDataException("The requested release is not a forward update for this installation.");
         }
         GitHubReleaseAsset receipt = PortableReleaseResolver.SelectBuildReceipt(release) ??
@@ -82,8 +92,20 @@ internal static class ManagedUpdateCoordinator
             throw new IOException("The installation changed while the update was prepared. Please check for updates again.");
         cancellation.ThrowIfCancellationRequested();
         progress?.Report(new("Opening Setup. Follow its instructions to finish the update…", Applying: true));
-        operations.LaunchVerifiedInstaller(installer, resolved);
-        return resolved; // Setup opened; installation success is NOT asserted.
+        int? exitCode = await operations.RunVerifiedInstallerAsync(installer, resolved,
+            request.ReopenAfterUpdate).ConfigureAwait(false);
+        if (!request.ReopenAfterUpdate) return ManagedUpdateOutcome.SetupOpened;
+        if (exitCode is 3010 or 1641) return ManagedUpdateOutcome.RestartRequired;
+        if (exitCode is 1223 or 1602) return ManagedUpdateOutcome.Canceled;
+        if (exitCode != 0)
+            throw new IOException($"Setup did not complete successfully (exit code {exitCode.GetValueOrDefault(-1)}). See the Setup log.");
+
+        ValidateRoot(request, operations);
+        if (!resolved.VerifyInstalled(operations.ReadIdentity(request.TargetDirectory, request.LaunchExe)))
+            throw new IOException("The installed version could not be verified. Check the Setup log before opening DS4Windows.");
+
+        operations.ReopenApplication(request, resolved);
+        return ManagedUpdateOutcome.Reopened;
     }
 
     private static void ValidateRoot(ManagedUpdateRequest request, IManagedUpdateOperations operations)
@@ -98,14 +120,14 @@ internal sealed class ManagedUpdateOperations : IManagedUpdateOperations, IDispo
     private readonly string stage;
     private readonly PortableUpdateOperations transport;
     private readonly Func<string, string> validateRegisteredRoot;
-    private readonly Action<ProcessStartInfo> startInstaller;
+    private readonly Func<ProcessStartInfo, Process> startInstaller;
     private readonly Func<string, string> readFileVersion;
     private readonly List<SafeFileHandle> stagePins = new();
     private bool launched;
     private string downloadedInstaller;
 
     internal ManagedUpdateOperations(Func<string, string> validateRegisteredRoot = null,
-        HttpMessageHandler handler = null, Action<ProcessStartInfo> startInstaller = null,
+        HttpMessageHandler handler = null, Func<ProcessStartInfo, Process> startInstaller = null,
         Func<string, string> readFileVersion = null, string stagingParent = null)
     {
         this.validateRegisteredRoot = validateRegisteredRoot ?? UpdateDeploymentPolicy.ValidateManagedRoot;
@@ -188,7 +210,8 @@ internal sealed class ManagedUpdateOperations : IManagedUpdateOperations, IDispo
         return destination;
     }
 
-    public void LaunchVerifiedInstaller(string path, PortableReleaseIdentity release)
+    public async Task<int?> RunVerifiedInstallerAsync(string path, PortableReleaseIdentity release,
+        bool finishAutomatically)
     {
         string expected = Path.Combine(stage, release.Asset.name);
         if (!string.Equals(path, expected, StringComparison.Ordinal) || path != downloadedInstaller)
@@ -196,19 +219,50 @@ internal sealed class ManagedUpdateOperations : IManagedUpdateOperations, IDispo
         PortablePackageTransaction.ValidateNoReparse(path);
         // Deny writes and deletion from hash verification through ShellExecute
         // (including UAC). Do not execute a second, unverified file snapshot.
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (file.Length != release.Asset.size || !ReleaseChannelPolicy.TryGetAssetSha256(release.Asset, out string digest) ||
-            !Convert.ToHexString(SHA256.HashData(file)).Equals(digest, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("The installer does not match its verified release digest and size.");
-        file.Position = 0;
-        ValidatePeImage(file);
-        if (!Version.TryParse(readFileVersion(path), out Version version) || version != release.FileVersion)
-            throw new InvalidDataException("The installer Windows version does not match the selected release.");
-        var start = new ProcessStartInfo(path) { UseShellExecute = true, Verb = "runas", WorkingDirectory = stage };
-        start.ArgumentList.Add("/install");
-        start.ArgumentList.Add("/norestart");
-        startInstaller(start);
-        launched = true;
+        Process setup;
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (file.Length != release.Asset.size || !ReleaseChannelPolicy.TryGetAssetSha256(release.Asset, out string digest) ||
+                !Convert.ToHexString(SHA256.HashData(file)).Equals(digest, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The installer does not match its verified release digest and size.");
+            file.Position = 0;
+            ValidatePeImage(file);
+            if (!Version.TryParse(readFileVersion(path), out Version version) || version != release.FileVersion)
+                throw new InvalidDataException("The installer Windows version does not match the selected release.");
+            var start = new ProcessStartInfo(path) { UseShellExecute = true, WorkingDirectory = stage };
+            start.ArgumentList.Add("/install");
+            start.ArgumentList.Add("/norestart");
+            // For a staged in-app relaunch, let Burn elevate the package work
+            // while its UI retains the initiating Windows user's identity.
+            if (finishAutomatically) start.ArgumentList.Add("--finish-update-automatically");
+            else start.Verb = "runas";
+            setup = startInstaller(start);
+            launched = true;
+        }
+
+        using (setup)
+        {
+            if (!finishAutomatically) return null;
+            if (setup == null) throw new IOException("Windows did not return the DS4Windows Setup process.");
+            // Once Setup has started, cancellation belongs to Setup. Cancelling
+            // preparation here must not interrupt an in-progress MSI upgrade.
+            await setup.WaitForExitAsync().ConfigureAwait(false);
+            return setup.ExitCode;
+        }
+    }
+
+    public void ReopenApplication(ManagedUpdateRequest request, PortableReleaseIdentity release)
+    {
+        string path = Path.Combine(request.TargetDirectory, request.LaunchExe);
+        PortablePackageTransaction.ValidateNoReparse(path);
+        using var image = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!release.VerifyInstalled(ReadIdentity(request.TargetDirectory, request.LaunchExe)))
+            throw new IOException("The installed version changed before DS4Windows could reopen.");
+        using Process application = Process.Start(new ProcessStartInfo(path)
+        {
+            UseShellExecute = false,
+            WorkingDirectory = request.TargetDirectory,
+        }) ?? throw new IOException("Windows could not reopen DS4Windows.");
     }
 
     internal static void ValidatePeImage(Stream input)
@@ -229,10 +283,8 @@ internal sealed class ManagedUpdateOperations : IManagedUpdateOperations, IDispo
         }
     }
 
-    private static void StartInstaller(ProcessStartInfo start)
-    {
-        using Process setup = Process.Start(start) ?? throw new IOException("Windows could not open DS4Windows Setup.");
-    }
+    private static Process StartInstaller(ProcessStartInfo start) =>
+        Process.Start(start) ?? throw new IOException("Windows could not open DS4Windows Setup.");
 
     public void Dispose()
     {
