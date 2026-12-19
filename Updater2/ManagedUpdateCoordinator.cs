@@ -96,7 +96,7 @@ internal static class ManagedUpdateCoordinator
             request.ReopenAfterUpdate).ConfigureAwait(false);
         if (!request.ReopenAfterUpdate) return ManagedUpdateOutcome.SetupOpened;
         if (exitCode is 3010 or 1641) return ManagedUpdateOutcome.RestartRequired;
-        if (exitCode == 1223) return ManagedUpdateOutcome.Canceled;
+        if (exitCode is 1223 or 1602) return ManagedUpdateOutcome.Canceled;
         if (exitCode != 0)
             throw new IOException($"Setup did not complete successfully (exit code {exitCode.GetValueOrDefault(-1)}). See the Setup log.");
 

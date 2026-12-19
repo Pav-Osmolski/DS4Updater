@@ -79,6 +79,7 @@ public sealed class ManagedUpdateTests
     [DataRow(3010, nameof(ManagedUpdateOutcome.RestartRequired))]
     [DataRow(1641, nameof(ManagedUpdateOutcome.RestartRequired))]
     [DataRow(1223, nameof(ManagedUpdateOutcome.Canceled))]
+    [DataRow(1602, nameof(ManagedUpdateOutcome.Canceled))]
     public async Task AutomaticReopeningRequiresSuccessfulSetup(int exitCode, string expected)
     {
         var operations = new FakeOperations(MakeFixture()) { SetupExitCode = exitCode };
