@@ -4,7 +4,8 @@ using System.IO;
 
 namespace DS4Updater;
 
-internal sealed record ManagedUpdateRequest(string TargetDirectory, string ReleaseTag, string LaunchExe)
+internal sealed record ManagedUpdateRequest(string TargetDirectory, string ReleaseTag, string LaunchExe,
+    bool ReopenAfterUpdate = false)
 {
     internal const string ManagedFlag = "--managed-safe-v1";
 
@@ -14,7 +15,7 @@ internal sealed record ManagedUpdateRequest(string TargetDirectory, string Relea
         if (args is null) throw new ArgumentNullException(nameof(args));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         string tag = null, launch = "DS4Windows.exe", target = null;
-        bool explicitManaged = false;
+        bool explicitManaged = false, reopenAfterUpdate = false;
         for (int i = 0; i < args.Length; i++)
         {
             string option = args[i];
@@ -29,6 +30,9 @@ internal sealed record ManagedUpdateRequest(string TargetDirectory, string Relea
                     break;
                 case ManagedFlag:
                     explicitManaged = true;
+                    break;
+                case "--reopen-after-update":
+                    reopenAfterUpdate = true;
                     break;
                 case "--targetDirectory":
                     if (++i == args.Length || string.IsNullOrWhiteSpace(args[i]) || !Path.IsPathFullyQualified(args[i]) ||
@@ -51,6 +55,9 @@ internal sealed record ManagedUpdateRequest(string TargetDirectory, string Relea
                     throw new ArgumentException("Unrecognized installed update option: " + option);
             }
         }
+        if (reopenAfterUpdate && (!explicitManaged || target == null))
+            throw new ArgumentException("Automatic reopening requires a staged installed update.");
+
         string executable = Path.GetFullPath(executablePath);
         if (!string.Equals(Path.GetFileName(executable), "DS4Updater.exe", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The installed updater executable has an unexpected name.");
@@ -70,6 +77,9 @@ internal sealed record ManagedUpdateRequest(string TargetDirectory, string Relea
                     Path.GetDirectoryName(executable), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The updater is not in its registered DS4Windows installation.");
         }
-        return new(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), tag, launch);
+        if (reopenAfterUpdate && string.Equals(Path.GetDirectoryName(executable), root, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The updater must run from its cache while Setup replaces the installed copy.");
+
+        return new(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), tag, launch, reopenAfterUpdate);
     }
 }

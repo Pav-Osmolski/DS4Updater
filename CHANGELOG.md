@@ -4,6 +4,8 @@ Release history for the Pav-Osmolski DS4Updater fork.
 
 ## Unreleased
 
+- Let installed DS4Windows updates reopen the verified app in the initiating user's session when requested. Setup still handles approval and required restarts. Thanks to [u/KirkyV](https://www.reddit.com/user/KirkyV/) for the request.
+
 ## [2.0.12](https://github.com/Pav-Osmolski/DS4Updater/releases/tag/v2.0.12)
 
 - Recover interrupted portable updates when the installed files contain a mixture of verified package states. After DS4Windows exits, the updater can restore verified backup bytes or let a verified forward update replace the affected files. It preserves transaction records when verification fails.

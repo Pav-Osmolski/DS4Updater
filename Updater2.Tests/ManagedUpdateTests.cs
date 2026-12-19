@@ -64,6 +64,43 @@ public sealed class ManagedUpdateTests
     }
 
     [TestMethod]
+    public void AutomaticReopeningRequiresExplicitManagedUpdateFromTheCache()
+    {
+        const string cache = @"C:\Users\test\AppData\Local\DS4Windows\verified-updater\DS4Updater.exe";
+        string[] args = { "--managed-safe-v1", "--targetDirectory", Root, "--reopen-after-update" };
+        Assert.IsTrue(ManagedUpdateRequest.Parse(args, cache, _ => Root, _ => Root).ReopenAfterUpdate);
+        Assert.ThrowsException<ArgumentException>(() => ManagedUpdateRequest.Parse(args, Updater, _ => Root, _ => Root));
+        Assert.ThrowsException<ArgumentException>(() => ManagedUpdateRequest.Parse(new[] { "--reopen-after-update" },
+            Updater, _ => Root, _ => Root));
+    }
+
+    [TestMethod]
+    [DataRow(0, nameof(ManagedUpdateOutcome.Reopened))]
+    [DataRow(3010, nameof(ManagedUpdateOutcome.RestartRequired))]
+    [DataRow(1641, nameof(ManagedUpdateOutcome.RestartRequired))]
+    [DataRow(1223, nameof(ManagedUpdateOutcome.Canceled))]
+    public async Task AutomaticReopeningRequiresSuccessfulSetup(int exitCode, string expected)
+    {
+        var operations = new FakeOperations(MakeFixture()) { SetupExitCode = exitCode };
+        var result = await ManagedUpdateCoordinator.ExecuteAsync(new(Root, Tag, "DS4Windows.exe", true),
+            operations, null, default);
+        Assert.AreEqual(expected, result.ToString());
+        Assert.AreEqual(exitCode == 0, operations.Calls.Contains("reopen"));
+        if (exitCode == 0) CollectionAssert.AreEqual(new[] { "root", "identity", "reopen" }, operations.Calls.TakeLast(3).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(1603)]
+    [DataRow(0)]
+    public async Task FailedOrUnverifiedSetupDoesNotReopen(int exitCode)
+    {
+        var operations = new FakeOperations(MakeFixture()) { SetupExitCode = exitCode, CommitUpdatedIdentity = false };
+        await Assert.ThrowsExceptionAsync<IOException>(() => ManagedUpdateCoordinator.ExecuteAsync(
+            new(Root, Tag, "DS4Windows.exe", true), operations, null, default));
+        Assert.IsFalse(operations.Calls.Contains("reopen"));
+    }
+
+    [TestMethod]
     public void InstallerReceiptWorksWithoutPortableZipAndBindsExactVersionHashAndName()
     {
         Fixture fixture = MakeFixture();
@@ -100,8 +137,8 @@ public sealed class ManagedUpdateTests
     {
         var operations = new FakeOperations(MakeFixture());
         var request = new ManagedUpdateRequest(Root, Tag, "DS4Windows.exe");
-        PortableReleaseIdentity result = await ManagedUpdateCoordinator.ExecuteAsync(request, operations, null, default);
-        Assert.AreEqual(Tag, result.Tag);
+        ManagedUpdateOutcome result = await ManagedUpdateCoordinator.ExecuteAsync(request, operations, null, default);
+        Assert.AreEqual(ManagedUpdateOutcome.SetupOpened, result);
         CollectionAssert.AreEqual(new[] { "root", "identity", "release", "receipt", "download", "root", "identity", "launch" }, operations.Calls);
     }
 
@@ -145,7 +182,8 @@ public sealed class ManagedUpdateTests
     public async Task ManagedMissingTagUsesChannelSelectionWithoutReinstallingSameRelease()
     {
         var operations = new FakeOperations(MakeFixture()) { Installed = new(Version, Tag, Tag) };
-        Assert.IsNull(await ManagedUpdateCoordinator.ExecuteAsync(new(Root, null, "DS4Windows.exe"), operations, null, default));
+        Assert.AreEqual(ManagedUpdateOutcome.UpToDate,
+            await ManagedUpdateCoordinator.ExecuteAsync(new(Root, null, "DS4Windows.exe"), operations, null, default));
         Assert.IsFalse(operations.Calls.Contains("download"));
         Assert.IsNull(operations.RequestedTag);
         Assert.IsTrue(operations.Prerelease);
@@ -175,10 +213,11 @@ public sealed class ManagedUpdateTests
                     launch = start;
                     Assert.ThrowsException<IOException>(() => { using var mutation = new FileStream(start.FileName, FileMode.Open, FileAccess.Write); });
                     Assert.ThrowsException<IOException>(() => Directory.Move(start.WorkingDirectory, start.WorkingDirectory + "-renamed"));
+                    return null;
                 }, _ => Version, parent);
             PortableReleaseIdentity release = PortableReleaseResolver.ResolveInstaller(fixture.Release, "x64", fixture.Receipt);
             string path = await operations.DownloadInstallerAsync(release.Asset, default);
-            operations.LaunchVerifiedInstaller(path, release);
+            Assert.IsNull(await operations.RunVerifiedInstallerAsync(path, release, finishAutomatically: false));
             Assert.IsNotNull(launch);
             Assert.IsTrue(launch.UseShellExecute);
             Assert.AreEqual("runas", launch.Verb);
@@ -200,11 +239,11 @@ public sealed class ManagedUpdateTests
             try
             {
                 using var operations = new ManagedUpdateOperations(_ => Root, new StaticHandler(fixture.Image),
-                    _ => started = true, _ => failure == "version" ? "5.0.12.0" : Version, parent);
+                    _ => { started = true; return null; }, _ => failure == "version" ? "5.0.12.0" : Version, parent);
                 PortableReleaseIdentity release = PortableReleaseResolver.ResolveInstaller(fixture.Release, "x64", fixture.Receipt);
                 string path = await operations.DownloadInstallerAsync(release.Asset, default);
                 if (failure == "tamper") File.AppendAllText(path, "changed");
-                Assert.ThrowsException<InvalidDataException>(() => operations.LaunchVerifiedInstaller(path, release));
+                await Assert.ThrowsExceptionAsync<InvalidDataException>(() => operations.RunVerifiedInstallerAsync(path, release, false));
                 Assert.IsFalse(started);
             }
             finally { Directory.Delete(parent, true); }
@@ -242,7 +281,17 @@ public sealed class ManagedUpdateTests
         { Calls.Add("receipt"); return Task.FromResult(fixture.Receipt); }
         public Task<string> DownloadInstallerAsync(GitHubReleaseAsset asset, CancellationToken cancellation)
         { Calls.Add("download"); AfterDownload?.Invoke(); return Task.FromResult(@"C:\stage\" + asset.name); }
-        public void LaunchVerifiedInstaller(string path, PortableReleaseIdentity release) => Calls.Add("launch");
+        internal int SetupExitCode = 0;
+        internal bool CommitUpdatedIdentity = true;
+        public Task<int?> RunVerifiedInstallerAsync(string path, PortableReleaseIdentity release, bool finishAutomatically)
+        {
+            Calls.Add("launch");
+            if (!finishAutomatically) return Task.FromResult<int?>(null);
+            if (SetupExitCode == 0 && CommitUpdatedIdentity)
+                Installed = new(release.FileVersion.ToString(), release.PackageTag, release.PackageTag);
+            return Task.FromResult<int?>(SetupExitCode);
+        }
+        public void ReopenApplication(ManagedUpdateRequest request, PortableReleaseIdentity release) => Calls.Add("reopen");
     }
 
     private sealed record Fixture(GitHubRelease Release, byte[] Receipt, byte[] Image);
